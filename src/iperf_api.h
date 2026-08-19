@@ -33,6 +33,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
+#include "cjson.h"
 #ifdef __cplusplus
 extern "C" { /* open extern "C" */
 #endif
@@ -246,6 +247,12 @@ void	iperf_set_test_connect_timeout(struct iperf_test *ipt, int ct);
  *
  */
 int      iperf_exchange_parameters(struct iperf_test * test);
+
+/*
+ * parameters_to_json - build the cJSON object holding the client's
+ * test parameters (used by exchange_parameters and one-way mode)
+ */
+cJSON*   iperf_parameters_to_json(struct iperf_test * test);
 
 /**
  * add_to_interval_list -- adds new interval to the interval_list

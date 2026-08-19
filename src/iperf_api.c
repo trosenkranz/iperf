@@ -2469,118 +2469,135 @@ iperf_exchange_results(struct iperf_test *test)
 
 /*************************************************************/
 
+/*
+ * iperf_parameters_to_json - build the cJSON object holding the
+ * client's test parameters (used for the parameter exchange over
+ * the control connection in a normal test, and for the INIT
+ * datagram of a one-way test).  Returns NULL on error with i_errno
+ * set; the caller must delete the object.
+ */
+cJSON *
+iperf_parameters_to_json(struct iperf_test *test)
+{
+    cJSON *j;
+
+    j = cJSON_CreateObject();
+    if (j == NULL) {
+	i_errno = IESENDPARAMS;
+	return NULL;
+    }
+    if (test->protocol->id == Ptcp)
+        cJSON_AddTrueToObject(j, "tcp");
+    else if (test->protocol->id == Pudp)
+        cJSON_AddTrueToObject(j, "udp");
+        else if (test->protocol->id == Psctp)
+            cJSON_AddTrueToObject(j, "sctp");
+    cJSON_AddNumberToObject(j, "omit", test->omit);
+    if (test->server_affinity != -1)
+        cJSON_AddNumberToObject(j, "server_affinity", test->server_affinity);
+    cJSON_AddNumberToObject(j, "time", test->duration);
+        cJSON_AddNumberToObject(j, "num", test->settings->bytes);
+        cJSON_AddNumberToObject(j, "blockcount", test->settings->blocks);
+    if (test->settings->mss)
+        cJSON_AddNumberToObject(j, "MSS", test->settings->mss);
+    if (test->no_delay)
+        cJSON_AddTrueToObject(j, "nodelay");
+    cJSON_AddNumberToObject(j, "parallel", test->num_streams);
+    if (test->reverse)
+        cJSON_AddTrueToObject(j, "reverse");
+    if (test->bidirectional)
+                cJSON_AddTrueToObject(j, "bidirectional");
+#if defined(HAVE_IPPROTO_MPTCP)
+    if (test->mptcp)
+        cJSON_AddTrueToObject(j, "mptcp");
+#endif
+    if (test->settings->socket_bufsize)
+        cJSON_AddNumberToObject(j, "window", test->settings->socket_bufsize);
+    if (test->settings->blksize)
+        cJSON_AddNumberToObject(j, "len", test->settings->blksize);
+    if (test->settings->rate)
+        cJSON_AddNumberToObject(j, "bandwidth", test->settings->rate);
+    if (test->settings->fqrate)
+        cJSON_AddNumberToObject(j, "fqrate", test->settings->fqrate);
+    if (test->settings->pacing_timer)
+        cJSON_AddNumberToObject(j, "pacing_timer", test->settings->pacing_timer);
+    if (test->settings->burst)
+        cJSON_AddNumberToObject(j, "burst", test->settings->burst);
+
+    /* Send UDP GSO/GRO settings from client to server */
+    /* Always send these fields to allow server to use GSO/GRO even if client doesn't support it */
+    if (test->protocol->id == Pudp) {
+        cJSON_AddNumberToObject(j, "gso", test->settings->gso);
+        cJSON_AddNumberToObject(j, "gso_dg_size", test->settings->gso_dg_size);
+        cJSON_AddNumberToObject(j, "gso_bf_size", test->settings->gso_bf_size);
+        cJSON_AddNumberToObject(j, "gro", test->settings->gro);
+        cJSON_AddNumberToObject(j, "gro_bf_size", test->settings->gro_bf_size);
+    }
+    if (test->settings->tos)
+        cJSON_AddNumberToObject(j, "TOS", test->settings->tos);
+    if (test->settings->flowlabel)
+        cJSON_AddNumberToObject(j, "flowlabel", test->settings->flowlabel);
+    if (test->title)
+        cJSON_AddStringToObject(j, "title", test->title);
+    if (test->extra_data)
+        cJSON_AddStringToObject(j, "extra_data", test->extra_data);
+    if (test->congestion)
+        cJSON_AddStringToObject(j, "congestion", test->congestion);
+    if (test->congestion_used)
+        cJSON_AddStringToObject(j, "congestion_used", test->congestion_used);
+    if (test->get_server_output)
+        cJSON_AddNumberToObject(j, "get_server_output", iperf_get_test_get_server_output(test));
+    if (test->udp_counters_64bit)
+        cJSON_AddNumberToObject(j, "udp_counters_64bit", iperf_get_test_udp_counters_64bit(test));
+    if (test->repeating_payload)
+        cJSON_AddNumberToObject(j, "repeating_payload", test->repeating_payload);
+    if (test->zerocopy)
+        cJSON_AddNumberToObject(j, "zerocopy", test->zerocopy);
+#if defined(HAVE_DONT_FRAGMENT)
+    if (test->settings->dont_fragment)
+        cJSON_AddNumberToObject(j, "dont_fragment", test->settings->dont_fragment);
+#endif /* HAVE_DONT_FRAGMENT */
+#if defined(HAVE_SSL)
+    /* Send authentication parameters */
+    if (test->settings->client_username && test->settings->client_password && test->settings->client_rsa_pubkey){
+        int rc = encode_auth_setting(test->settings->client_username, test->settings->client_password, test->settings->client_rsa_pubkey, &test->settings->authtoken, test->use_pkcs1_padding);
+
+        if (rc) {
+    	cJSON_Delete(j);
+    	i_errno = IESENDPARAMS;
+    	return NULL;
+        }
+
+        cJSON_AddStringToObject(j, "authtoken", test->settings->authtoken);
+    }
+#endif // HAVE_SSL
+    if (test->settings->skip_rx_copy)
+        cJSON_AddNumberToObject(j, "skip_rx_copy", test->settings->skip_rx_copy);
+    cJSON_AddStringToObject(j, "client_version", IPERF_VERSION);
+    return j;
+}
+
 static int
 send_parameters(struct iperf_test *test)
 {
     int r = 0;
     cJSON *j;
 
-    j = cJSON_CreateObject();
-    if (j == NULL) {
+    j = iperf_parameters_to_json(test);
+    if (j == NULL)
+	return -1;
+
+    if (test->debug) {
+	char *str = cJSON_Print(j);
+	printf("send_parameters:\n%s\n", str);
+	cJSON_free(str);
+    }
+
+    if (JSON_write(test->ctrl_sck, j) < 0) {
 	i_errno = IESENDPARAMS;
 	r = -1;
-    } else {
-	if (test->protocol->id == Ptcp)
-	    cJSON_AddTrueToObject(j, "tcp");
-	else if (test->protocol->id == Pudp)
-	    cJSON_AddTrueToObject(j, "udp");
-        else if (test->protocol->id == Psctp)
-            cJSON_AddTrueToObject(j, "sctp");
-	cJSON_AddNumberToObject(j, "omit", test->omit);
-	if (test->server_affinity != -1)
-	    cJSON_AddNumberToObject(j, "server_affinity", test->server_affinity);
-	cJSON_AddNumberToObject(j, "time", test->duration);
-        cJSON_AddNumberToObject(j, "num", test->settings->bytes);
-        cJSON_AddNumberToObject(j, "blockcount", test->settings->blocks);
-	if (test->settings->mss)
-	    cJSON_AddNumberToObject(j, "MSS", test->settings->mss);
-	if (test->no_delay)
-	    cJSON_AddTrueToObject(j, "nodelay");
-	cJSON_AddNumberToObject(j, "parallel", test->num_streams);
-	if (test->reverse)
-	    cJSON_AddTrueToObject(j, "reverse");
-	if (test->bidirectional)
-	            cJSON_AddTrueToObject(j, "bidirectional");
-#if defined(HAVE_IPPROTO_MPTCP)
-	if (test->mptcp)
-	    cJSON_AddTrueToObject(j, "mptcp");
-#endif
-	if (test->settings->socket_bufsize)
-	    cJSON_AddNumberToObject(j, "window", test->settings->socket_bufsize);
-	if (test->settings->blksize)
-	    cJSON_AddNumberToObject(j, "len", test->settings->blksize);
-	if (test->settings->rate)
-	    cJSON_AddNumberToObject(j, "bandwidth", test->settings->rate);
-	if (test->settings->fqrate)
-	    cJSON_AddNumberToObject(j, "fqrate", test->settings->fqrate);
-	if (test->settings->pacing_timer)
-	    cJSON_AddNumberToObject(j, "pacing_timer", test->settings->pacing_timer);
-	if (test->settings->burst)
-	    cJSON_AddNumberToObject(j, "burst", test->settings->burst);
-
-	/* Send UDP GSO/GRO settings from client to server */
-	/* Always send these fields to allow server to use GSO/GRO even if client doesn't support it */
-	if (test->protocol->id == Pudp) {
-	    cJSON_AddNumberToObject(j, "gso", test->settings->gso);
-	    cJSON_AddNumberToObject(j, "gso_dg_size", test->settings->gso_dg_size);
-	    cJSON_AddNumberToObject(j, "gso_bf_size", test->settings->gso_bf_size);
-	    cJSON_AddNumberToObject(j, "gro", test->settings->gro);
-	    cJSON_AddNumberToObject(j, "gro_bf_size", test->settings->gro_bf_size);
-	}
-	if (test->settings->tos)
-	    cJSON_AddNumberToObject(j, "TOS", test->settings->tos);
-	if (test->settings->flowlabel)
-	    cJSON_AddNumberToObject(j, "flowlabel", test->settings->flowlabel);
-	if (test->title)
-	    cJSON_AddStringToObject(j, "title", test->title);
-	if (test->extra_data)
-	    cJSON_AddStringToObject(j, "extra_data", test->extra_data);
-	if (test->congestion)
-	    cJSON_AddStringToObject(j, "congestion", test->congestion);
-	if (test->congestion_used)
-	    cJSON_AddStringToObject(j, "congestion_used", test->congestion_used);
-	if (test->get_server_output)
-	    cJSON_AddNumberToObject(j, "get_server_output", iperf_get_test_get_server_output(test));
-	if (test->udp_counters_64bit)
-	    cJSON_AddNumberToObject(j, "udp_counters_64bit", iperf_get_test_udp_counters_64bit(test));
-	if (test->repeating_payload)
-	    cJSON_AddNumberToObject(j, "repeating_payload", test->repeating_payload);
-	if (test->zerocopy)
-	    cJSON_AddNumberToObject(j, "zerocopy", test->zerocopy);
-#if defined(HAVE_DONT_FRAGMENT)
-	if (test->settings->dont_fragment)
-	    cJSON_AddNumberToObject(j, "dont_fragment", test->settings->dont_fragment);
-#endif /* HAVE_DONT_FRAGMENT */
-#if defined(HAVE_SSL)
-	/* Send authentication parameters */
-	if (test->settings->client_username && test->settings->client_password && test->settings->client_rsa_pubkey){
-	    int rc = encode_auth_setting(test->settings->client_username, test->settings->client_password, test->settings->client_rsa_pubkey, &test->settings->authtoken, test->use_pkcs1_padding);
-
-	    if (rc) {
-		cJSON_Delete(j);
-		i_errno = IESENDPARAMS;
-		return -1;
-	    }
-
-	    cJSON_AddStringToObject(j, "authtoken", test->settings->authtoken);
-	}
-#endif // HAVE_SSL
-	if (test->settings->skip_rx_copy)
-	    cJSON_AddNumberToObject(j, "skip_rx_copy", test->settings->skip_rx_copy);
-	cJSON_AddStringToObject(j, "client_version", IPERF_VERSION);
-
-	if (test->debug) {
-	    char *str = cJSON_Print(j);
-	    printf("send_parameters:\n%s\n", str);
-	    cJSON_free(str);
-	}
-
-	if (JSON_write(test->ctrl_sck, j) < 0) {
-	    i_errno = IESENDPARAMS;
-	    r = -1;
-	}
-	cJSON_Delete(j);
     }
+    cJSON_Delete(j);
     return r;
 }
 
