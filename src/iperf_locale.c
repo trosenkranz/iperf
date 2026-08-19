@@ -361,6 +361,9 @@ const char report_diskfile[] =
 const char report_done[] =
 "iperf Done.\n";
 
+const char report_one_way_note[] =
+"Notice (one-way mode): measured throughput and drop count are reported by the server only.\n";
+
 const char report_read_lengths[] =
 "[%3d] Read lengths occurring in more than 5%% of reads:\n";
 

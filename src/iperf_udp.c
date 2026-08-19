@@ -336,6 +336,16 @@ iperf_udp_send(struct iperf_stream *sp)
         --sp->packet_count;     /* Don't count messages that no data was sent from them.
                                  * Allows "resending" a massage with the same numbering */
         if (r < 0) {
+            /*
+             * One-way mode: ECONNREFUSED means an ICMP port
+             * unreachable error came back over the return path of
+             * the connected UDP socket (e.g. the receiver is not
+             * listening yet), and this datagram was not sent.  On a
+             * truly unidirectional link this cannot happen at all;
+             * skip the datagram instead of failing the test.
+             */
+            if (sp->test->one_way && errno == ECONNREFUSED)
+                return NET_SOFTERROR;
             if (r == NET_SOFTERROR && sp->test->debug_level >= DEBUG_LEVEL_INFO)
                 printf("UDP send failed on NET_SOFTERROR. errno=%s\n", strerror(errno));
             return r;
@@ -741,6 +751,14 @@ iperf_udp_connect(struct iperf_test *test)
     tv.tv_usec = 0;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (struct timeval *)&tv, sizeof(struct timeval));
 #endif
+
+    /*
+     * One-way mode has no back-channel: the connect handshake reply
+     * can never arrive, so skip the handshake.  The server learns the
+     * client address from the INIT datagrams instead.
+     */
+    if (test->one_way)
+	return s;
 
     /*
      * Write a datagram to the UDP stream to let the server know we're here.

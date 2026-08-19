@@ -62,6 +62,7 @@ extern const char report_autotune[] ;
 extern const char report_omit_done[] ;
 extern const char report_diskfile[] ;
 extern const char report_done[] ;
+extern const char report_one_way_note[] ;
 extern const char report_read_lengths[] ;
 extern const char report_read_length_times[] ;
 extern const char report_bw_header[] ;

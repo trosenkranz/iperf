@@ -495,6 +495,35 @@ extern int gerror; /* error value from getaddrinfo(3), for use in internal error
 /* In Reverse mode, maximum number of packets to wait for "accept" response - to handle out of order packets */
 #define MAX_REVERSE_OUT_OF_ORDER_PACKETS 2
 
+/*
+ * One-way mode (--one-way) control datagram format.  All control
+ * datagrams share a fixed header of big-endian fields:
+ *
+ *   uint32  magic      ONEWAY_MAGIC ("1P3W")
+ *   uint8   version    ONEWAY_VERSION
+ *   uint8   type       ONEWAY_TYPE_INIT / ONEWAY_TYPE_END
+ *   uint8   reserved   0
+ *   uint8   cookie_len length of the following cookie (COOKIE_SIZE)
+ *   uint8[] cookie     test cookie (ASCII UUID incl. NUL)
+ *
+ * INIT datagrams additionally carry a big-endian uint32 json_len
+ * followed by json_len bytes of the NUL-terminated JSON parameter
+ * blob (the same parameters exchanged over the control connection
+ * in a normal test).  END datagrams consist of the header only.
+ *
+ * Data datagrams carry no magic; a datagram is treated as a control
+ * datagram only if magic, version and cookie all match.
+ */
+#define ONEWAY_MAGIC 0x31503357		/* "1P3W" */
+#define ONEWAY_VERSION 1		/* one-way protocol version */
+#define ONEWAY_HDR_SIZE 8		/* magic(4) + version + type + reserved + cookie_len */
+#define ONEWAY_TYPE_INIT 1		/* carries the test parameters as JSON */
+#define ONEWAY_TYPE_END 2		/* marks the end of the data stream */
+#define ONEWAY_INIT_BURST 10		/* INIT datagrams sent at test start */
+#define ONEWAY_INIT_SPACING_USECS 100000	/* 100 ms between INIT datagrams */
+#define ONEWAY_END_BURST 5		/* END datagrams sent at test end */
+#define ONEWAY_END_SPACING_USECS 100000		/* 100 ms between END datagrams */
+
 #define GSO_MAX_DG_IN_BF (1 << 7UL) // 128 - the Linux Kernel limit hardcoded as `UDP_MAX_SEGMENTS (1 << 7UL)` in `udpgso.c`
 #define GSO_BF_MAX_SIZE MAX_UDP_BLOCKSIZE
 #define GRO_BF_MAX_SIZE MAX_UDP_BLOCKSIZE

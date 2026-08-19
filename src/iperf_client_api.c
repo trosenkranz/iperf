@@ -592,6 +592,346 @@ iperf_client_end(struct iperf_test *test)
 }
 
 
+/*
+ * one_way_sleep - sleep for the given number of microseconds.
+ * select() without any file descriptors is used as a portable
+ * sub-second sleep.
+ */
+static void
+one_way_sleep(int64_t usecs)
+{
+    struct timeval tv;
+
+    tv.tv_sec = usecs / SEC_TO_US;
+    tv.tv_usec = usecs % SEC_TO_US;
+    select(0, NULL, NULL, NULL, &tv);
+}
+
+/*
+ * one_way_send_control - send a single one-way control datagram
+ * (INIT or END, see ONEWAY_* in iperf.h) on the given stream's
+ * socket.  INIT datagrams carry the JSON parameter string
+ * (including its terminating NUL, as counted by json_len) as
+ * payload.
+ *
+ * A write can fail with ECONNREFUSED if an ICMP error from an
+ * earlier datagram is pending on the connected socket (possible
+ * only on bidirectional paths, e.g. loopback without a receiver);
+ * the datagram is silently dropped in that case, so retry a few
+ * times to make sure the control datagram actually goes out.
+ */
+static int
+one_way_send_control(struct iperf_stream *sp, uint8_t type, const char *json, size_t json_len)
+{
+    struct iperf_test *test = sp->test;
+    char *buf;
+    size_t len;
+    uint32_t u32;
+    ssize_t r;
+    int i;
+
+    len = ONEWAY_HDR_SIZE + COOKIE_SIZE;
+    if (type == ONEWAY_TYPE_INIT)
+        len += sizeof(u32) + json_len;
+    buf = (char *) malloc(len);
+    if (buf == NULL) {
+        i_errno = IESENDMESSAGE;
+        return -1;
+    }
+
+    u32 = htonl(ONEWAY_MAGIC);
+    memcpy(buf, &u32, sizeof(u32));
+    buf[4] = ONEWAY_VERSION;
+    buf[5] = type;
+    buf[6] = 0;                            /* reserved */
+    buf[7] = COOKIE_SIZE;
+    memcpy(buf + ONEWAY_HDR_SIZE, test->cookie, COOKIE_SIZE);
+    if (type == ONEWAY_TYPE_INIT) {
+        u32 = htonl((uint32_t) json_len);
+        memcpy(buf + ONEWAY_HDR_SIZE + COOKIE_SIZE, &u32, sizeof(u32));
+        memcpy(buf + ONEWAY_HDR_SIZE + COOKIE_SIZE + sizeof(u32), json, json_len);
+    }
+
+    if (test->debug)
+        printf("one-way: sending %s datagram (%d bytes) on socket %d\n", type == ONEWAY_TYPE_INIT ? "INIT" : "END", (int) len, sp->socket);
+
+    r = -1;
+    for (i = 0; i < 5; i++) {
+        r = write(sp->socket, buf, len);
+        if (r == (ssize_t) len)
+            break;
+        if (errno != ECONNREFUSED && errno != EAGAIN)
+            break;
+    }
+    free(buf);
+    if (r != (ssize_t) len) {
+        i_errno = IESENDMESSAGE;
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * iperf_one_way_client - run a one-way (--one-way) UDP test.
+ *
+ * One-way mode assumes a strictly unidirectional path to the
+ * server: there is no TCP control connection and no feedback of
+ * any kind.  The test parameters are announced in a burst of INIT
+ * datagrams (redundant to survive datagram loss; the spacing of the
+ * burst doubles as the startup delay before data transmission
+ * begins), the regular send path then transmits the data stream,
+ * and a burst of END datagrams finally tells the server that the
+ * test is over (the server also ends on its idle timeout).
+ *
+ * Only send-side statistics can be printed here; throughput and
+ * drop count are measured and reported by the server.
+ */
+static int
+iperf_one_way_client(struct iperf_test *test)
+{
+    int i;
+    int result;
+    struct iperf_time now;
+    struct timeval *timeout;
+    struct timeval cap_timeout;
+    struct iperf_stream *sp;
+    cJSON *j;
+    char *json_str;
+    size_t json_len;
+
+    /* Fail fast (before any datagram is sent) if there is nowhere to send. */
+    if (test->server_hostname == NULL) {
+        iperf_err(test, "one-way mode requires a server host (-c)");
+        i_errno = IEINITTEST;
+        return -1;
+    }
+
+    /*
+     * Pick the UDP block size if not explicitly set.  Without a
+     * control connection there is no MSS to learn, so always use
+     * the default (mirrors the corresponding logic in
+     * iperf_connect()).
+     */
+    if (test->settings->blksize == 0) {
+        test->settings->blksize = DEFAULT_UDP_BLKSIZE;
+        if (test->verbose) {
+            printf("Setting UDP block size to %d\n", test->settings->blksize);
+        }
+    }
+
+    /*
+     * The parameters would normally be exchanged over the control
+     * connection at this point, followed by the connection banner.
+     */
+    if (test->on_connect)
+        test->on_connect(test);
+
+    /* Create the single send stream (client-side connect only). */
+    if (iperf_create_streams(test, test->mode) < 0)
+        return -1;
+    sp = SLIST_FIRST(&test->streams);
+
+    /*
+     * Announce the test parameters.  Ten INIT datagrams spaced
+     * 100 ms apart (~1 s total) both survive datagram loss and give
+     * the server time to prepare; the server deduplicates by
+     * cookie.
+     */
+    j = iperf_parameters_to_json(test);
+    if (j == NULL)
+        return -1;
+    json_str = cJSON_PrintUnformatted(j);
+    cJSON_Delete(j);
+    if (json_str == NULL) {
+        i_errno = IEMESSAGE;
+        return -1;
+    }
+    json_len = strlen(json_str) + 1;    /* include the terminating NUL */
+    if (ONEWAY_HDR_SIZE + COOKIE_SIZE + sizeof(uint32_t) + json_len > MAX_UDP_BLOCKSIZE) {
+        i_errno = IESENDPARAMS;
+        free(json_str);
+        return -1;
+    }
+    for (i = 0; i < ONEWAY_INIT_BURST; i++) {
+        if (one_way_send_control(sp, ONEWAY_TYPE_INIT, json_str, json_len) < 0) {
+            free(json_str);
+            return -1;
+        }
+        one_way_sleep(ONEWAY_INIT_SPACING_USECS);
+    }
+    free(json_str);
+
+    /*
+     * Initialize the test and the timers, exactly as the server
+     * driven TEST_START exchange would do in a normal test.
+     */
+    if (iperf_init_test(test) < 0)
+        return -1;
+    if (create_client_timers(test) < 0)
+        return -1;
+    if (create_client_omit_timer(test) < 0)
+        return -1;
+    if (test->mode)
+        if (iperf_create_send_timers(test) < 0)
+            return -1;
+
+    test->state = TEST_RUNNING;
+
+    /* Create and spin up the sender thread (in a normal test this
+       happens when the first control message arrives). */
+    {
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) != 0) {
+            i_errno = IEPTHREADATTRINIT;
+            return -1;
+        }
+
+        SLIST_FOREACH(sp, &test->streams, streams) {
+            if (pthread_create(&(sp->thr), &attr, &iperf_client_worker_run, sp) != 0) {
+                i_errno = IEPTHREADCREATE;
+                return -1;
+            }
+            sp->thread_created = 1;
+            if (test->debug_level >= DEBUG_LEVEL_INFO) {
+                iperf_printf(test, "Thread FD %d created\n", sp->socket);
+            }
+        }
+        if (test->debug_level >= DEBUG_LEVEL_INFO) {
+            iperf_printf(test, "All threads created\n");
+        }
+        if (pthread_attr_destroy(&attr) != 0) {
+            i_errno = IEPTHREADATTRDESTROY;
+            return -1;
+        }
+    }
+
+    /*
+     * Self-driven main loop: a stripped-down version of the normal
+     * client loop below, without the control socket and without
+     * any receive handling.  The sender thread does the actual
+     * data transmission; this loop drives the (stats/reporter/duration)
+     * timers and checks the end conditions.
+     */
+    for (;;) {
+        iperf_time_now(&now);
+        timeout = tmr_timeout(&now);
+        if (timeout == NULL) {
+            /*
+             * Without any pending timers (e.g. a byte-limited test
+             * with -i 0) select() would block forever, but the end
+             * conditions below still need to be checked regularly.
+             * A short cap also bounds how long a sender thread that
+             * reached its target keeps spinning.
+             */
+            cap_timeout.tv_sec = 0;
+            cap_timeout.tv_usec = 100000;
+            timeout = &cap_timeout;
+        }
+
+        result = select(0, NULL, NULL, NULL, timeout);
+        if (result < 0 && errno != EINTR) {
+            i_errno = IESELECT;
+            return -1;
+        }
+
+        /* Run the timers. */
+        iperf_time_now(&now);
+        tmr_run(&now);
+
+        /*
+         * Is the test done yet?  We have to be out of omitting
+         * mode, and then we have to have fulfilled one of the
+         * ending criteria, either by time, bytes, or blocks.
+         */
+        if ((!test->omitting) &&
+            (test->done ||
+             (test->settings->bytes != 0 && test->bytes_sent >= test->settings->bytes) ||
+             (test->settings->blocks != 0 && test->blocks_sent >= test->settings->blocks))) {
+
+            /*
+             * Cancel the periodic timers.  As the timers are not re-set in this stage their
+             * expiration time is in the past, so without the cancellation the select() timeout is set to 0,
+             * and it enters a loop while waiting the exchanged results, etc.
+             */
+            if (test->stats_timer != NULL) {
+                tmr_cancel(test->stats_timer);
+                test->stats_timer = NULL;
+            }
+            if (test->reporter_timer != NULL) {
+                tmr_cancel(test->reporter_timer);
+                test->reporter_timer = NULL;
+            }
+
+            /* Cancel the outstanding sender thread. */
+            SLIST_FOREACH(sp, &test->streams, streams) {
+                int rc;
+                sp->done = 1;
+                if (sp->thread_created == 1) {
+                    rc = pthread_cancel(sp->thr);
+                    if (rc != 0 && rc != ESRCH) {
+                        i_errno = IEPTHREADCANCEL;
+                        errno = rc;
+                        iperf_err(test, "sender cancel in pthread_cancel - %s", iperf_strerror(i_errno));
+                        return -1;
+                    }
+                    rc = pthread_join(sp->thr, NULL);
+                    if (rc != 0 && rc != ESRCH) {
+                        i_errno = IEPTHREADJOIN;
+                        errno = rc;
+                        iperf_err(test, "sender cancel in pthread_join - %s", iperf_strerror(i_errno));
+                        return -1;
+                    }
+                    if (test->debug_level >= DEBUG_LEVEL_INFO) {
+                        iperf_printf(test, "Thread FD %d stopped\n", sp->socket);
+                    }
+                    sp->thread_created = 0;
+                }
+            }
+
+            /* Final send-side statistics.  DISPLAY_RESULTS is the
+               state in which the normal client flow prints its final
+               report (from iperf_client_end). */
+            test->done = 1;
+            cpu_util(test->cpu_util);
+            test->stats_callback(test);
+            test->state = DISPLAY_RESULTS;
+            test->reporter_callback(test);
+            if (!test->json_output)
+                iperf_printf(test, "%s", report_one_way_note);
+
+            /*
+             * Tell the server the test is over: five END datagrams
+             * spaced 100 ms apart (redundant to survive datagram
+             * loss; the server also ends on its idle timeout).
+             */
+            sp = SLIST_FIRST(&test->streams);
+            for (i = 0; i < ONEWAY_END_BURST; i++) {
+                if (one_way_send_control(sp, ONEWAY_TYPE_END, NULL, 0) < 0)
+                    return -1;
+                one_way_sleep(ONEWAY_END_SPACING_USECS);
+            }
+
+            /* Close the stream sockets. */
+            SLIST_FOREACH(sp, &test->streams, streams) {
+                close(sp->socket);
+                if (sp->buffer_fd >= 0) {
+                    close(sp->buffer_fd);
+                    sp->buffer_fd = -1;
+                }
+            }
+
+            /*
+             * Everything is finished here: the caller's
+             * control-connection loop must not run (there is no
+             * control connection).
+             */
+            test->state = IPERF_DONE;
+            return 0;
+        }
+    }
+}
+
+
 int
 iperf_run_client(struct iperf_test * test)
 {
@@ -638,8 +978,16 @@ iperf_run_client(struct iperf_test * test)
 	iflush(test);
     }
 
-    /* Start the client and connect to the server */
-    if (iperf_connect(test) < 0)
+    /*
+     * Start the client and connect to the server.  One-way mode
+     * never opens a control connection; it runs the whole test on
+     * its own and returns only after the test has finished.
+     */
+    if (test->one_way) {
+        make_cookie(test->cookie);
+        if (iperf_one_way_client(test) < 0)
+            goto cleanup_and_fail;
+    } else if (iperf_connect(test) < 0)
         goto cleanup_and_fail;
 
     /* Begin calculating CPU utilization */
