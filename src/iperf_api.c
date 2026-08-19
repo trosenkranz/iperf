@@ -1127,6 +1127,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         {"parallel", required_argument, NULL, 'P'},
         {"reverse", no_argument, NULL, 'R'},
         {"bidir", no_argument, NULL, OPT_BIDIRECTIONAL},
+        {"one-way", no_argument, NULL, OPT_ONE_WAY},
         {"window", required_argument, NULL, 'w'},
         {"bind", required_argument, NULL, 'B'},
 #if defined(CAN_BIND_TO_DEVICE)
@@ -1437,6 +1438,9 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
                 }
                 iperf_set_test_bidirectional(test, 1);
                 client_flag = 1;
+                break;
+            case OPT_ONE_WAY:
+                test->one_way = 1;
                 break;
             case 'w':
                 // XXX: This is a socket buffer, not specific to TCP
@@ -1827,6 +1831,49 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
     if (test->role == 's' && gsro_flag) {
         i_errno = IECLIENTONLY;
         return -1;
+    }
+
+    /* Check one-way mode option compatibility. */
+    if (test->one_way) {
+        if (test->role == 's') {
+            /* A one-way server only ever receives UDP data. */
+            set_protocol(test, Pudp);
+        } else if (test->protocol->id != Pudp) {
+            i_errno = IEONEWAYNEEDUDP;
+            return -1;
+        }
+        if (test->reverse) {
+            errarg = "--reverse";
+            i_errno = IEONEWAYINCOMPAT;
+            return -1;
+        }
+        if (test->bidirectional) {
+            errarg = "--bidir";
+            i_errno = IEONEWAYINCOMPAT;
+            return -1;
+        }
+        if (test->num_streams > 1) {
+            errarg = "--parallel greater than 1";
+            i_errno = IEONEWAYINCOMPAT;
+            return -1;
+        }
+        if (test->get_server_output) {
+            errarg = "--get-server-output";
+            i_errno = IEONEWAYINCOMPAT;
+            return -1;
+        }
+#if defined(HAVE_SSL)
+        if (client_username || client_rsa_public_key) {
+            errarg = "client authentication (--username/--rsa-public-key-path)";
+            i_errno = IEONEWAYINCOMPAT;
+            return -1;
+        }
+        if (server_rsa_private_key || test->server_authorized_users) {
+            errarg = "server authentication (--rsa-private-key-path/--authorized-users-path)";
+            i_errno = IEONEWAYINCOMPAT;
+            return -1;
+        }
+#endif // HAVE_SSL
     }
 
     /* Show platform support warnings only after confirming we're in client mode */
@@ -3775,6 +3822,7 @@ iperf_reset_test(struct iperf_test *test)
 
     test->reverse = 0;
     test->bidirectional = 0;
+    test->one_way = 0;
     test->no_delay = 0;
 
     FD_ZERO(&test->read_set);

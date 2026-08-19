@@ -213,6 +213,12 @@ iperf_strerror(int int_errno)
         case IEBADDSCP:
             snprintf(errstr, len, "bad DSCP value (numeric: 0-63 inclusive, symbolic: one of [af11-13, af21-23, af31-33, af41-43, cs1-7, ef, va, lowdelay, throughput, reliability])");
             break;
+        case IEONEWAYNEEDUDP:
+            snprintf(errstr, len, "--one-way requires UDP (specify -u or --udp)");
+            break;
+        case IEONEWAYINCOMPAT:
+            snprintf(errstr, len, "one-way mode is not compatible with %s", errarg);
+            break;
         case IESETCLIENTAUTH:
             snprintf(errstr, len, "you must specify a username, password, and path to a valid RSA public key");
             break;
