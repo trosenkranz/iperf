@@ -2604,327 +2604,362 @@ send_parameters(struct iperf_test *test)
 
 /*************************************************************/
 
+
+/*
+ * apply_parameters - apply the cJSON object holding the client's
+ * test parameters to the test.  Used for the parameter exchange
+ * over the control connection in a normal test, and for the INIT
+ * datagram of a one-way test.  The object is deleted by this
+ * function.  Returns 0 on success, -1 on error with i_errno set.
+ */
+static int
+apply_parameters(struct iperf_test *test, cJSON *j)
+{
+    int r = 0;
+    cJSON *j_p;
+
+    if (test->debug) {
+        char *str;
+        str = cJSON_Print(j);
+        printf("get_parameters:\n%s\n", str );
+        cJSON_free(str);
+    }
+
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "tcp", cJSON_True)) != NULL)
+        set_protocol(test, Ptcp);
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "udp", cJSON_True)) != NULL) {
+        /* Disallow UDP transfers if we already are to/from a file */
+        if (test->diskfile_name != NULL) {
+            i_errno = IEUDPFILETRANSFER;
+            r = -1;
+        }
+        else {
+            /* Not to/from a file, set UDP protocol as intended*/
+            set_protocol(test, Pudp);
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "sctp", cJSON_True)) != NULL)
+        set_protocol(test, Psctp);
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "omit", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0  || j_p->valueint > MAX_OMIT_TIME){
+            i_errno = IEOMIT;
+            r = -1;
+        } else {
+            test->omit = j_p->valueint;
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "server_affinity", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0  || j_p->valueint > 1024) {
+            i_errno = IEAFFINITY;
+            r = -1;
+        } else {
+            test->server_affinity = j_p->valueint;
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "time", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0  || j_p->valueint > MAX_TIME) {
+            i_errno = IEDURATION;
+            r = -1;
+        } else {
+            test->duration = j_p->valueint;
+        }
+    }
+    test->settings->bytes = 0;
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "num", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0){
+            i_errno = IERECVPARAMS;
+            r = -1;
+        } else {
+            test->settings->bytes = j_p->valueint;
+        }
+    }
+    test->settings->blocks = 0;
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "blockcount", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0){
+            i_errno = IERECVPARAMS;
+            r = -1;
+        } else {
+            test->settings->blocks = j_p->valueint;
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "MSS", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0  || j_p->valueint > MAX_MSS) {
+            i_errno = IEMSS;
+            r = -1;
+        } else {
+            test->settings->mss = j_p->valueint;
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "nodelay", cJSON_True)) != NULL)
+        test->no_delay = 1;
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "parallel", cJSON_Number)) != NULL){
+        if (j_p->valueint < 1  || j_p->valueint > MAX_STREAMS) {
+            i_errno = IENUMSTREAMS;
+            r = -1;
+        } else {
+            test->num_streams = j_p->valueint;
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "reverse", cJSON_True)) != NULL)
+        iperf_set_test_reverse(test, 1);
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "bidirectional", cJSON_True)) != NULL)
+        iperf_set_test_bidirectional(test, 1);
+#if defined(HAVE_IPPROTO_MPTCP)
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "mptcp", cJSON_True)) != NULL)
+        test->mptcp = 1;
+#endif
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "window", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0 || j_p->valueint > MAX_TCP_BUFFER){
+            i_errno = IEBUFSIZE;
+            r = -1;
+        }
+        else {
+            test->settings->socket_bufsize = j_p->valueint;
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "len", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0){
+            i_errno = IEBLOCKSIZE;
+            r = -1;
+        } else {
+            test->settings->blksize = j_p->valueint;
+        }
+    }
+
+    /* Accept UDP GSO/GRO settings provided by the client */
+    /* Always accept these fields to allow server to use GSO/GRO based on its own support */
+    // Should be TrueObject
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "gso", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0){
+            i_errno = IERECVPARAMS;
+            r = -1;
+        } else {
+            test->settings->gso = j_p->valueint;
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "gso_dg_size", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0){
+            i_errno = IERECVPARAMS;
+            r = -1;
+        } else {
+            test->settings->gso_dg_size = j_p->valueint;
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "gso_bf_size", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0){
+            i_errno = IERECVPARAMS;
+            r = -1;
+        } else {
+            test->settings->gso_bf_size = j_p->valueint;
+        }
+    }
+
+    /* Backward-compatibility: If client didn't send GSO params, derive from blksize. */
+    if (test->protocol->id == Pudp && test->settings->gso == 1 && test->settings->gso_dg_size == 0) {
+        test->settings->gso_dg_size = test->settings->blksize;
+        if (test->settings->gso_dg_size > 0) {
+            test->settings->gso_bf_size = (test->settings->gso_bf_size / test->settings->gso_dg_size) * test->settings->gso_dg_size;
+        } else {
+            test->settings->gso_dg_size = DEFAULT_UDP_BLKSIZE;
+        }
+    }
+
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "gro", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0 || j_p->valueint > 1){
+            i_errno = IERECVPARAMS;
+            r = -1;
+        } else {
+            test->settings->gro = j_p->valueint;
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "gro_bf_size", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0){
+            i_errno = IERECVPARAMS;
+            r = -1;
+        } else {
+            test->settings->gro_bf_size = j_p->valueint;
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "bandwidth", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0){
+            i_errno = IERECVPARAMS;
+            r = -1;
+        } else {
+            test->settings->rate = j_p->valueint;
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "fqrate", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0){
+            i_errno = IERECVPARAMS;
+            r = -1;
+        } else {
+            test->settings->fqrate = j_p->valueint;
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "pacing_timer", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0){
+            i_errno = IERECVPARAMS;
+            r = -1;
+        } else {
+            test->settings->pacing_timer = j_p->valueint;
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "burst", cJSON_Number)) != NULL){
+        if (j_p->valueint <= 0 || j_p->valueint > MAX_BURST){
+            i_errno = IEBURST;
+            r = -1;
+        } else {
+            test->settings->burst = j_p->valueint;
+        }
+    }
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "TOS", cJSON_Number)) != NULL){
+        if (j_p->valueint < 0 || j_p->valueint > 255){
+            i_errno = IEBADTOS;
+            r = -1;
+        } else {
+            test->settings->tos = j_p->valueint;
+        }
+    }
+#if defined(HAVE_FLOWLABEL)
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "flowlabel", cJSON_Number)) != NULL){
+        if (j_p->valueint < 1 || j_p->valueint > 0xfffff ){
+            i_errno = IESETFLOW;
+            r = -1;
+        } else {
+            test->settings->flowlabel = j_p->valueint;
+        }
+    }
+#endif /* HAVE_FLOWLABEL */
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "title", cJSON_String)) != NULL)
+        test->title = strdup(j_p->valuestring);
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "extra_data", cJSON_String)) != NULL)
+        test->extra_data = strdup(j_p->valuestring);
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "congestion", cJSON_String)) != NULL)
+        test->congestion = strdup(j_p->valuestring);
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "congestion_used", cJSON_String)) != NULL)
+        test->congestion_used = strdup(j_p->valuestring);
+    // Should be TrueObject
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "get_server_output", cJSON_Number)) != NULL)
+        iperf_set_test_get_server_output(test, 1);
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "udp_counters_64bit", cJSON_Number)) != NULL)
+        iperf_set_test_udp_counters_64bit(test, 1);
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "repeating_payload", cJSON_Number)) != NULL)
+        test->repeating_payload = 1;
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "zerocopy", cJSON_Number)) != NULL){
+        test->zerocopy = (j_p->valueint) ? 1: 0;
+    }
+#if defined(HAVE_DONT_FRAGMENT)
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "dont_fragment", cJSON_Number)) != NULL){
+        test->settings->dont_fragment = (j_p->valueint) ? 1: 0;
+    }
+#endif /* HAVE_DONT_FRAGMENT */
+#if defined(HAVE_SSL)
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "authtoken", cJSON_String)) != NULL)
+    test->settings->authtoken = strdup(j_p->valuestring);
+#endif //HAVE_SSL
+    if ((j_p = iperf_cJSON_GetObjectItemType(j, "skip_rx_copy", cJSON_Number)) != NULL){
+        test->settings->skip_rx_copy = (j_p->valueint) ? 1: 0;
+    }
+    if (test->mode && test->protocol->id == Ptcp && has_tcpinfo_retransmits())
+        test->sender_has_retransmits = 1;
+    if (test->settings->rate)
+        cJSON_AddNumberToObject(test->json_start, "target_bitrate", test->settings->rate);
+
+    cJSON_Delete(j);
+
+    /* Check flag / role compatibility. */
+    if ((test->protocol->id != Pudp && test->settings->blksize <= 0)
+        || test->settings->blksize > MAX_BLOCKSIZE) {
+        i_errno = IEBLOCKSIZE;
+        return -1;
+    }
+    if (test->protocol->id == Pudp &&
+        (test->settings->blksize > 0 &&
+            (test->settings->blksize < MIN_UDP_BLOCKSIZE || test->settings->blksize > MAX_UDP_BLOCKSIZE))) {
+        i_errno = IEUDPBLOCKSIZE;
+        return -1;
+    }
+
+  if (test->protocol->id == Pudp && test->settings->gso) {
+      test->settings->gso_dg_size = test->settings->blksize;
+      /* use the multiple of datagram size for the best efficiency. */
+      if (test->settings->gso_dg_size > 0) {
+          test->settings->gso_bf_size = (test->settings->gso_bf_size / test->settings->gso_dg_size) * test->settings->gso_dg_size;
+      }
+   }
+
+
+    /* Ensure that the client does not request to run longer than the server's configured max */
+    if ((test->max_server_duration > 0) && (((test->duration + test->omit) > test->max_server_duration) || (test->duration == 0))) {
+        i_errno = IEMAXSERVERTESTDURATIONEXCEEDED;
+        r = -1;
+    }
+
+
+    /* Ensure that total requested data rate is not above the server's limit */
+    iperf_size_t total_requested_rate = test->num_streams * test->settings->rate * (test->mode == BIDIRECTIONAL? 2 : 1);
+    if (test->settings->bitrate_limit && total_requested_rate > test->settings->bitrate_limit) {
+        i_errno = IETOTALRATE;
+        r = -1;
+    }
+
+    total_requested_rate = test->num_streams * test->settings->fqrate * (test->mode == BIDIRECTIONAL? 2 : 1);
+    if (test->settings->bitrate_limit && total_requested_rate > test->settings->bitrate_limit) {
+        i_errno = IETOTALRATE;
+        r = -1;
+    }
+
+    /* Ensure a sending server supports zerocpy */
+    if (test->zerocopy == 1 && test->mode != RECEIVER && !has_sendfile()) {
+        i_errno = IENOSENDFILE; // Zerocopy required for the Server but is not supported
+        return -1;
+    }
+
+    /* Ensure a receiving server supports Skip Rx Copy in reverse/bidir modes */
+#if !defined(HAVE_MSG_TRUNC)
+    if (test->settings->skip_rx_copy == 1 && test->mode != RECEIVER) {
+        i_errno = IERVRSONLYSKIPRXCOPY;
+        return -1;
+    }
+#endif /* !HAVE_MSG_TRUNC */
+
+
+    return r;
+}
+
+/*
+ * iperf_json_to_parameters - parse a NUL-terminated JSON string
+ * holding the test parameters and apply them to the test.  One-way
+ * mode receives the same parameter blob inside its INIT datagrams
+ * that a normal test exchanges over the control connection.
+ * Returns 0 on success, -1 on error with i_errno set.
+ */
+int
+iperf_json_to_parameters(struct iperf_test *test, const char *json)
+{
+    cJSON *j;
+
+    j = cJSON_Parse(json);
+    if (j == NULL) {
+	i_errno = IERECVPARAMS;
+	return -1;
+    }
+    return apply_parameters(test, j);
+}
+
 static int
 get_parameters(struct iperf_test *test)
 {
-    int r = 0;
     cJSON *j;
-    cJSON *j_p;
 
     j = JSON_read(test->ctrl_sck, MAX_PARAMS_JSON_STRING);
     if (j == NULL) {
 	i_errno = IERECVPARAMS;
-        r = -1;
-    } else {
-	if (test->debug) {
-            char *str;
-            str = cJSON_Print(j);
-            printf("get_parameters:\n%s\n", str );
-            cJSON_free(str);
-	}
-
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "tcp", cJSON_True)) != NULL)
-	    set_protocol(test, Ptcp);
-        if ((j_p = iperf_cJSON_GetObjectItemType(j, "udp", cJSON_True)) != NULL) {
-            /* Disallow UDP transfers if we already are to/from a file */
-            if (test->diskfile_name != NULL) {
-                i_errno = IEUDPFILETRANSFER;
-                r = -1;
-            }
-            else {
-                /* Not to/from a file, set UDP protocol as intended*/
-                set_protocol(test, Pudp);
-            }
-        }
-        if ((j_p = iperf_cJSON_GetObjectItemType(j, "sctp", cJSON_True)) != NULL)
-            set_protocol(test, Psctp);
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "omit", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0  || j_p->valueint > MAX_OMIT_TIME){
-                i_errno = IEOMIT;
-                r = -1;
-            } else {
-	        test->omit = j_p->valueint;
-            }
-        }
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "server_affinity", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0  || j_p->valueint > 1024) {
-                i_errno = IEAFFINITY;
-                r = -1;
-            } else {
-	        test->server_affinity = j_p->valueint;
-            }
-        }
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "time", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0  || j_p->valueint > MAX_TIME) {
-                i_errno = IEDURATION;
-                r = -1;
-            } else {
-	        test->duration = j_p->valueint;
-            }
-        }
-        test->settings->bytes = 0;
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "num", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
-                i_errno = IERECVPARAMS;
-                r = -1;
-            } else {
-                test->settings->bytes = j_p->valueint;
-            }
-        }
-        test->settings->blocks = 0;
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "blockcount", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
-                i_errno = IERECVPARAMS;
-                r = -1;
-            } else {
-	        test->settings->blocks = j_p->valueint;
-            }
-        }
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "MSS", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0  || j_p->valueint > MAX_MSS) {
-                i_errno = IEMSS;
-                r = -1;
-            } else {
-	        test->settings->mss = j_p->valueint;
-            }
-        }
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "nodelay", cJSON_True)) != NULL)
-	    test->no_delay = 1;
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "parallel", cJSON_Number)) != NULL){
-            if (j_p->valueint < 1  || j_p->valueint > MAX_STREAMS) {
-                i_errno = IENUMSTREAMS;
-                r = -1;
-            } else {
-	        test->num_streams = j_p->valueint;
-            }
-        }
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "reverse", cJSON_True)) != NULL)
-	    iperf_set_test_reverse(test, 1);
-        if ((j_p = iperf_cJSON_GetObjectItemType(j, "bidirectional", cJSON_True)) != NULL)
-            iperf_set_test_bidirectional(test, 1);
-#if defined(HAVE_IPPROTO_MPTCP)
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "mptcp", cJSON_True)) != NULL)
-	    test->mptcp = 1;
-#endif
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "window", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0 || j_p->valueint > MAX_TCP_BUFFER){
-                i_errno = IEBUFSIZE;
-                r = -1;
-            }
-            else {
-	        test->settings->socket_bufsize = j_p->valueint;
-            }
-        }
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "len", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
-                i_errno = IEBLOCKSIZE;
-                r = -1;
-            } else {
-	        test->settings->blksize = j_p->valueint;
-            }
-        }
-
-	/* Accept UDP GSO/GRO settings provided by the client */
-	/* Always accept these fields to allow server to use GSO/GRO based on its own support */
-        // Should be TrueObject
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "gso", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
-                i_errno = IERECVPARAMS;
-                r = -1;
-            } else {
-                test->settings->gso = j_p->valueint;
-            }
-        }
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "gso_dg_size", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
-                i_errno = IERECVPARAMS;
-                r = -1;
-            } else {
-	        test->settings->gso_dg_size = j_p->valueint;
-            }
-        }
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "gso_bf_size", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
-                i_errno = IERECVPARAMS;
-                r = -1;
-            } else {
-	        test->settings->gso_bf_size = j_p->valueint;
-            }
-        }
-
-	/* Backward-compatibility: If client didn't send GSO params, derive from blksize. */
-	if (test->protocol->id == Pudp && test->settings->gso == 1 && test->settings->gso_dg_size == 0) {
-	    test->settings->gso_dg_size = test->settings->blksize;
-	    if (test->settings->gso_dg_size > 0) {
-	        test->settings->gso_bf_size = (test->settings->gso_bf_size / test->settings->gso_dg_size) * test->settings->gso_dg_size;
-	    } else {
-	        test->settings->gso_dg_size = DEFAULT_UDP_BLKSIZE;
-	    }
-	}
-
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "gro", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0 || j_p->valueint > 1){
-                i_errno = IERECVPARAMS;
-                r = -1;
-            } else {
-	        test->settings->gro = j_p->valueint;
-            }
-        }
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "gro_bf_size", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
-                i_errno = IERECVPARAMS;
-                r = -1;
-            } else {
-	        test->settings->gro_bf_size = j_p->valueint;
-            }
-        }
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "bandwidth", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
-                i_errno = IERECVPARAMS;
-                r = -1;
-            } else {
-	        test->settings->rate = j_p->valueint;
-            }
-        }
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "fqrate", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
-                i_errno = IERECVPARAMS;
-                r = -1;
-            } else {
-	        test->settings->fqrate = j_p->valueint;
-            }
-        }
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "pacing_timer", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0){
-                i_errno = IERECVPARAMS;
-                r = -1;
-            } else {
-	        test->settings->pacing_timer = j_p->valueint;
-            }
-        }
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "burst", cJSON_Number)) != NULL){
-            if (j_p->valueint <= 0 || j_p->valueint > MAX_BURST){
-                i_errno = IEBURST;
-                r = -1;
-            } else {
-	        test->settings->burst = j_p->valueint;
-            }
-        }
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "TOS", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0 || j_p->valueint > 255){
-                i_errno = IEBADTOS;
-                r = -1;
-            } else {
-	        test->settings->tos = j_p->valueint;
-            }
-        }
-#if defined(HAVE_FLOWLABEL)
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "flowlabel", cJSON_Number)) != NULL){
-            if (j_p->valueint < 1 || j_p->valueint > 0xfffff ){
-                i_errno = IESETFLOW;
-                r = -1;
-            } else {
-	        test->settings->flowlabel = j_p->valueint;
-            }
-        }
-#endif /* HAVE_FLOWLABEL */
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "title", cJSON_String)) != NULL)
-	    test->title = strdup(j_p->valuestring);
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "extra_data", cJSON_String)) != NULL)
-	    test->extra_data = strdup(j_p->valuestring);
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "congestion", cJSON_String)) != NULL)
-	    test->congestion = strdup(j_p->valuestring);
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "congestion_used", cJSON_String)) != NULL)
-	    test->congestion_used = strdup(j_p->valuestring);
-        // Should be TrueObject
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "get_server_output", cJSON_Number)) != NULL)
-	    iperf_set_test_get_server_output(test, 1);
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "udp_counters_64bit", cJSON_Number)) != NULL)
-	    iperf_set_test_udp_counters_64bit(test, 1);
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "repeating_payload", cJSON_Number)) != NULL)
-	    test->repeating_payload = 1;
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "zerocopy", cJSON_Number)) != NULL){
-            test->zerocopy = (j_p->valueint) ? 1: 0;
-        }
-#if defined(HAVE_DONT_FRAGMENT)
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "dont_fragment", cJSON_Number)) != NULL){
-            test->settings->dont_fragment = (j_p->valueint) ? 1: 0;
-        }
-#endif /* HAVE_DONT_FRAGMENT */
-#if defined(HAVE_SSL)
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "authtoken", cJSON_String)) != NULL)
-        test->settings->authtoken = strdup(j_p->valuestring);
-#endif //HAVE_SSL
-	if ((j_p = iperf_cJSON_GetObjectItemType(j, "skip_rx_copy", cJSON_Number)) != NULL){
-            test->settings->skip_rx_copy = (j_p->valueint) ? 1: 0;
-        }
-	if (test->mode && test->protocol->id == Ptcp && has_tcpinfo_retransmits())
-	    test->sender_has_retransmits = 1;
-	if (test->settings->rate)
-	    cJSON_AddNumberToObject(test->json_start, "target_bitrate", test->settings->rate);
-
-	cJSON_Delete(j);
-
-        /* Check flag / role compatibility. */
-        if ((test->protocol->id != Pudp && test->settings->blksize <= 0)
-            || test->settings->blksize > MAX_BLOCKSIZE) {
-            i_errno = IEBLOCKSIZE;
-            return -1;
-        }
-        if (test->protocol->id == Pudp &&
-            (test->settings->blksize > 0 &&
-                (test->settings->blksize < MIN_UDP_BLOCKSIZE || test->settings->blksize > MAX_UDP_BLOCKSIZE))) {
-            i_errno = IEUDPBLOCKSIZE;
-            return -1;
-        }
-
-      if (test->protocol->id == Pudp && test->settings->gso) {
-          test->settings->gso_dg_size = test->settings->blksize;
-          /* use the multiple of datagram size for the best efficiency. */
-          if (test->settings->gso_dg_size > 0) {
-              test->settings->gso_bf_size = (test->settings->gso_bf_size / test->settings->gso_dg_size) * test->settings->gso_dg_size;
-          }
-       }
-
-
-        /* Ensure that the client does not request to run longer than the server's configured max */
-        if ((test->max_server_duration > 0) && (((test->duration + test->omit) > test->max_server_duration) || (test->duration == 0))) {
-            i_errno = IEMAXSERVERTESTDURATIONEXCEEDED;
-            r = -1;
-        }
-
-
-        /* Ensure that total requested data rate is not above the server's limit */
-        iperf_size_t total_requested_rate = test->num_streams * test->settings->rate * (test->mode == BIDIRECTIONAL? 2 : 1);
-        if (test->settings->bitrate_limit && total_requested_rate > test->settings->bitrate_limit) {
-            i_errno = IETOTALRATE;
-            r = -1;
-        }
-
-        total_requested_rate = test->num_streams * test->settings->fqrate * (test->mode == BIDIRECTIONAL? 2 : 1);
-        if (test->settings->bitrate_limit && total_requested_rate > test->settings->bitrate_limit) {
-            i_errno = IETOTALRATE;
-            r = -1;
-        }
-
-        /* Ensure a sending server supports zerocpy */
-        if (test->zerocopy == 1 && test->mode != RECEIVER && !has_sendfile()) {
-            i_errno = IENOSENDFILE; // Zerocopy required for the Server but is not supported
-            return -1;
-        }
-
-        /* Ensure a receiving server supports Skip Rx Copy in reverse/bidir modes */
-#if !defined(HAVE_MSG_TRUNC)
-        if (test->settings->skip_rx_copy == 1 && test->mode != RECEIVER) {
-            i_errno = IERVRSONLYSKIPRXCOPY;
-            return -1;
-        }
-#endif /* !HAVE_MSG_TRUNC */
-
-    } /* else */
-
-    return r;
+	return -1;
+    }
+    return apply_parameters(test, j);
 }
+
 
 /*************************************************************/
 

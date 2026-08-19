@@ -253,6 +253,7 @@ int      iperf_exchange_parameters(struct iperf_test * test);
  * test parameters (used by exchange_parameters and one-way mode)
  */
 cJSON*   iperf_parameters_to_json(struct iperf_test * test);
+int      iperf_json_to_parameters(struct iperf_test * test, const char *json);
 
 /**
  * add_to_interval_list -- adds new interval to the interval_list
