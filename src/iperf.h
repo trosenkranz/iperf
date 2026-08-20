@@ -530,6 +530,13 @@ extern int gerror; /* error value from getaddrinfo(3), for use in internal error
  * server, which is not changed for one-way mode.
  */
 #define ONEWAY_IDLE_TIMEOUT_USECS 2000000	/* 2 s without data ends a running test */
+/*
+ * Maximum number of datagrams the one-way receive loop drains from
+ * the socket queue before running the timers, so a sustained flood
+ * cannot starve the stats/reporter intervals and the duration
+ * watchdog.
+ */
+#define ONEWAY_DRAIN_BURST 1024		/* datagrams drained between timer runs */
 
 #define GSO_MAX_DG_IN_BF (1 << 7UL) // 128 - the Linux Kernel limit hardcoded as `UDP_MAX_SEGMENTS (1 << 7UL)` in `udpgso.c`
 #define GSO_BF_MAX_SIZE MAX_UDP_BLOCKSIZE

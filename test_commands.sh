@@ -43,6 +43,8 @@ host=$1
 # bidirectional mode
 ./src/iperf3 -c "$host" -P 2 -t 5 --bidir
 ./src/iperf3 -c "$host" -u -P 2 -t 5 --bidir
+# one-way mode (client sends blind; measured results appear on the server only)
+./src/iperf3 -c "$host" -u --one-way -t 5
 # zero copy
 ./src/iperf3 -c "$host" -Z -t 5
 ./src/iperf3 -c "$host" -Z -t 5 -R

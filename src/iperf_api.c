@@ -3841,6 +3841,16 @@ iperf_reset_test(struct iperf_test *test)
     if (test->remote_congestion_used)
         free(test->remote_congestion_used);
     test->remote_congestion_used = NULL;
+    /*
+     * A one-way server stays in one-way mode for the next test
+     * (iperf_run_server() is called in a loop for a server); a
+     * one-way client runs a single test, so clear the flag while
+     * the role is still known, keeping the library behavior of
+     * resetting the test mode.  Must happen before test->role is
+     * forced to 's' below.
+     */
+    if (test->role != 's')
+	test->one_way = 0;
     test->role = 's';
     test->mode = RECEIVER;
     test->sender_has_retransmits = 0;
@@ -3874,14 +3884,6 @@ iperf_reset_test(struct iperf_test *test)
 
     test->reverse = 0;
     test->bidirectional = 0;
-    /*
-     * A one-way server stays in one-way mode for the next test
-     * (iperf_run_server() is called in a loop for a server); a
-     * one-way client runs a single test, so clearing the flag
-     * there keeps the library behavior of resetting the test mode.
-     */
-    if (test->role != 's')
-	test->one_way = 0;
     test->no_delay = 0;
 
     FD_ZERO(&test->read_set);

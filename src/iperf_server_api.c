@@ -605,7 +605,15 @@ one_way_parse_control(char *buf, size_t len, uint8_t *type, char **cookie, uint3
 	    return -1;
 	memcpy(&u32, buf + ONEWAY_HDR_SIZE + COOKIE_SIZE, sizeof(u32));
 	*json_len = ntohl(u32);
-	if (*json_len < 2 || ONEWAY_HDR_SIZE + COOKIE_SIZE + sizeof(uint32_t) + (size_t) *json_len > len)
+	/*
+	 * Cap the JSON blob at the size the server buffers for it,
+	 * and compute the remaining bound without overflowing size_t
+	 * on 32-bit builds (json_len is attacker-controlled).  len is
+	 * at least ONEWAY_HDR_SIZE + COOKIE_SIZE + sizeof(uint32_t)
+	 * here, so the subtraction cannot underflow.
+	 */
+	if (*json_len < 2 || *json_len > MAX_PARAMS_JSON_STRING
+	    || *json_len > len - ONEWAY_HDR_SIZE - COOKIE_SIZE - sizeof(uint32_t))
 	    return -1;
 	*json = buf + ONEWAY_HDR_SIZE + COOKIE_SIZE + sizeof(uint32_t);
 	if ((*json)[*json_len - 1] != '\0')    /* the JSON blob must be NUL-terminated */
@@ -652,7 +660,7 @@ iperf_one_way_server(struct iperf_test *test)
     uint8_t type;
     char *cookie, *json;
     int64_t timeout_us;
-    int s, result, sz;
+    int s, result, sz, drained;
     int timers_running = 0;
 
     /*
@@ -675,13 +683,26 @@ iperf_one_way_server(struct iperf_test *test)
 	    i_errno = IESELECT;
 	    return -1;
 	}
+	if (result < 0)		/* EINTR: back to select(), not a blocking recvfrom() */
+	    continue;
 	if (result == 0) {
 	    test->server_forced_idle_restarts_count += 1;
 	    if (test->debug)
 		printf("Server restart (#%d) in idle state as no connection request was received for %d sec\n",
 		       test->server_forced_idle_restarts_count, test->settings->idle_timeout);
-	    i_errno = IENOMSG;
-	    return -1;
+	    /*
+	     * Mirror the normal server's forced idle restart: return 2
+	     * so main.c treats it as a clean restart (one-off servers
+	     * exit successfully) instead of printing an error.
+	     */
+	    cleanup_server(test);
+	    if (iperf_get_test_one_off(test)) {
+		if (test->debug)
+		    printf("No connection request was received for %d sec in one-off mode; exiting.\n",
+			   test->settings->idle_timeout);
+		exit(0);
+	    }
+	    return 2;
 	}
 	sa_len = sizeof(sa_peer);
 	sz = recvfrom(test->prot_listener, buf, sizeof(buf), 0, (struct sockaddr *) &sa_peer, &sa_len);
@@ -719,15 +740,15 @@ iperf_one_way_server(struct iperf_test *test)
     s = test->prot_listener;
     test->prot_listener = -1;
     if (connect(s, (struct sockaddr *) &sa_peer, sa_len) < 0) {
+	close(s);		/* no longer reachable through cleanup_server() */
 	i_errno = IESTREAMACCEPT;
 	return -1;
     }
 
     /* Check and set socket buffer sizes */
     result = iperf_udp_buffercheck(test, s);
-    if (result < 0)
-	/* error */
-	return result;
+    if (result < 0)	/* error */
+	goto err_close_s;
     /*
      * If the socket buffer was too small, but it was the default
      * size, then try explicitly setting it to something larger.
@@ -742,7 +763,7 @@ iperf_one_way_server(struct iperf_test *test)
 	    test->settings->socket_bufsize = bufsize;
 	    result = iperf_udp_buffercheck(test, s);
 	    if (result < 0)
-		return result;
+		goto err_close_s;
 	}
     }
 
@@ -753,7 +774,7 @@ iperf_one_way_server(struct iperf_test *test)
 
     /* apply other common socket options */
     if (iperf_common_sockopts(test, s) < 0)
-        return -1;
+        goto err_close_s;
 
     if ((sp = iperf_new_stream(test, s, 0)) == NULL)    /* receiving stream */
 	return -1;
@@ -792,9 +813,18 @@ iperf_one_way_server(struct iperf_test *test)
      */
     iperf_time_now(&last_data_time);
     for (;;) {
+	drained = 0;
 	for (;;) {
 	    sz = recv(sp->socket, hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT);
 	    if (sz < 0)
+		break;
+	    /*
+	     * Bound the number of datagrams drained before the
+	     * timers run, so a sustained flood cannot starve the
+	     * stats/reporter intervals and the duration watchdog;
+	     * the queued remainder is drained after the timers ran.
+	     */
+	    if (++drained >= ONEWAY_DRAIN_BURST)
 		break;
 	    memcpy(&magic, hdr, sizeof(magic));
 	    if (sz == (int) sizeof(hdr) && magic == htonl(ONEWAY_MAGIC) && (uint8_t) hdr[4] == ONEWAY_VERSION) {
@@ -899,6 +929,10 @@ iperf_one_way_server(struct iperf_test *test)
         test->on_test_finish(test);
     iperf_set_test_state(test, IPERF_DONE);
     return 0;
+
+  err_close_s:
+    close(s);
+    return -1;
 }
 
 
@@ -981,6 +1015,8 @@ iperf_run_server(struct iperf_test *test)
 	    cleanup_server(test);
 	    return -1;
 	}
+	if (rc > 0)		/* forced idle restart: already cleaned up */
+	    return rc;
 	if (test->json_output) {
 	    if (iperf_json_finish(test) < 0)
 		return -1;

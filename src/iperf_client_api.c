@@ -717,6 +717,17 @@ iperf_one_way_client(struct iperf_test *test)
         if (test->verbose) {
             printf("Setting UDP block size to %d\n", test->settings->blksize);
         }
+	/*
+	 * Re-derive the GSO segmentation from the chosen block size,
+	 * like iperf_connect() does after picking its default:
+	 * without the rounding, the buffer size is not a multiple of
+	 * the datagram size and each send would carry a partial
+	 * trailing segment without its sec/usec/pcount header.
+	 */
+	if (test->settings->gso) {
+	    test->settings->gso_dg_size = test->settings->blksize;
+	    test->settings->gso_bf_size = (test->settings->gso_bf_size / test->settings->gso_dg_size) * test->settings->gso_dg_size;
+	}
     }
 
     /*
@@ -747,7 +758,15 @@ iperf_one_way_client(struct iperf_test *test)
         return -1;
     }
     json_len = strlen(json_str) + 1;    /* include the terminating NUL */
-    if (ONEWAY_HDR_SIZE + COOKIE_SIZE + sizeof(uint32_t) + json_len > MAX_UDP_BLOCKSIZE) {
+    /*
+     * The server buffers a single INIT datagram at the size the
+     * control connection also accepts for the parameter blob, so a
+     * larger blob could never be received; fail with a clear error
+     * instead of sending datagrams the server must drop.
+     */
+    if (json_len > MAX_PARAMS_JSON_STRING) {
+        iperf_err(test, "one-way test parameters are %d bytes, but the server accepts at most %d (check -T/--extra-data and other lengthy options)",
+		  (int) json_len, MAX_PARAMS_JSON_STRING);
         i_errno = IESENDPARAMS;
         free(json_str);
         return -1;
