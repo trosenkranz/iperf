@@ -523,6 +523,13 @@ extern int gerror; /* error value from getaddrinfo(3), for use in internal error
 #define ONEWAY_INIT_SPACING_USECS 100000	/* 100 ms between INIT datagrams */
 #define ONEWAY_END_BURST 5		/* END datagrams sent at test end */
 #define ONEWAY_END_SPACING_USECS 100000		/* 100 ms between END datagrams */
+/*
+ * Dedicated idle timeout of a one-way server: a running test ends
+ * when no data datagram is received for this long (the END datagrams
+ * may all be lost).  Independent of the rcv_timeout of a normal
+ * server, which is not changed for one-way mode.
+ */
+#define ONEWAY_IDLE_TIMEOUT_USECS 2000000	/* 2 s without data ends a running test */
 
 #define GSO_MAX_DG_IN_BF (1 << 7UL) // 128 - the Linux Kernel limit hardcoded as `UDP_MAX_SEGMENTS (1 << 7UL)` in `udpgso.c`
 #define GSO_BF_MAX_SIZE MAX_UDP_BLOCKSIZE

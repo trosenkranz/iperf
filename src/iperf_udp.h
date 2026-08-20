@@ -58,6 +58,12 @@ int iperf_udp_listen(struct iperf_test *);
 
 int iperf_udp_connect(struct iperf_test *);
 
+int iperf_udp_buffercheck(struct iperf_test *, int s);
+
+int iperf_udp_gso(struct iperf_test *, int s);
+
+int iperf_udp_gro(struct iperf_test *, int s);
+
 int iperf_udp_init(struct iperf_test *);
 
 

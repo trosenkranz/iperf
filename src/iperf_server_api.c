@@ -112,6 +112,28 @@ iperf_server_worker_run(void *s) {
 int
 iperf_server_listen(struct iperf_test *test)
 {
+    int s;
+
+    if (test->one_way) {
+	/*
+	 * One-way mode has no TCP control connection.  The single
+	 * UDP socket receives the INIT datagrams announcing the test
+	 * and then serves as the data socket of the single stream
+	 * (see iperf_one_way_server()).
+	 */
+      retry_udp:
+	if ((s = netannounce(test->settings->domain, Pudp, test->bind_address, test->bind_dev, test->server_port)) < 0) {
+	    if (errno == EAFNOSUPPORT && (test->settings->domain == AF_INET6 || test->settings->domain == AF_UNSPEC)) {
+		warning("this system does not seem to support IPv6 - trying IPv4");
+		test->settings->domain = AF_INET;
+		goto retry_udp;
+	    } else {
+		i_errno = IELISTEN;
+		return -1;
+	    }
+	}
+	test->prot_listener = s;
+    } else {
     retry:
     if((test->listener = netannounce(test->settings->domain, Ptcp, test->bind_address, test->bind_dev, test->server_port)) < 0) {
 	if (errno == EAFNOSUPPORT && (test->settings->domain == AF_INET6 || test->settings->domain == AF_UNSPEC)) {
@@ -128,6 +150,7 @@ iperf_server_listen(struct iperf_test *test)
 	    return -1;
 	}
     }
+    }
 
     if (!test->json_output) {
         if (test->server_last_run_rc != 2)
@@ -143,8 +166,9 @@ iperf_server_listen(struct iperf_test *test)
 
     FD_ZERO(&test->read_set);
     FD_ZERO(&test->write_set);
-    FD_SET(test->listener, &test->read_set);
-    if (test->listener > test->max_fd) test->max_fd = test->listener;
+    s = test->one_way ? test->prot_listener : test->listener;
+    FD_SET(s, &test->read_set);
+    if (s > test->max_fd) test->max_fd = s;
 
     return 0;
 }
@@ -552,6 +576,332 @@ cleanup_server(struct iperf_test *test)
 }
 
 
+/*
+ * one_way_parse_control - parse a one-way control datagram (see
+ * the ONEWAY_* definitions in iperf.h).  On success returns 0 and
+ * fills *type and *cookie, plus *json and *json_len for INIT
+ * datagrams.  Returns -1 if the datagram is not a valid one-way
+ * control datagram.
+ */
+static int
+one_way_parse_control(char *buf, size_t len, uint8_t *type, char **cookie, uint32_t *json_len, char **json)
+{
+    uint32_t magic;
+    uint32_t u32;
+
+    if (len < ONEWAY_HDR_SIZE)
+	return -1;
+    memcpy(&magic, buf, sizeof(magic));
+    if (magic != htonl(ONEWAY_MAGIC))
+	return -1;
+    if ((uint8_t) buf[4] != ONEWAY_VERSION)
+	return -1;
+    *type = (uint8_t) buf[5];
+    if ((uint8_t) buf[7] != COOKIE_SIZE || len < ONEWAY_HDR_SIZE + COOKIE_SIZE)
+	return -1;
+    *cookie = buf + ONEWAY_HDR_SIZE;
+    if (*type == ONEWAY_TYPE_INIT) {
+	if (len < ONEWAY_HDR_SIZE + COOKIE_SIZE + sizeof(uint32_t))
+	    return -1;
+	memcpy(&u32, buf + ONEWAY_HDR_SIZE + COOKIE_SIZE, sizeof(u32));
+	*json_len = ntohl(u32);
+	if (*json_len < 2 || ONEWAY_HDR_SIZE + COOKIE_SIZE + sizeof(uint32_t) + (size_t) *json_len > len)
+	    return -1;
+	*json = buf + ONEWAY_HDR_SIZE + COOKIE_SIZE + sizeof(uint32_t);
+	if ((*json)[*json_len - 1] != '\0')    /* the JSON blob must be NUL-terminated */
+	    return -1;
+    } else if (*type != ONEWAY_TYPE_END) {
+	return -1;
+    }
+    return 0;
+}
+
+/*
+ * iperf_one_way_server - run a single one-way (--one-way) test on
+ * the server side.  One-way mode assumes a strictly unidirectional
+ * path from the client: there is no TCP control connection and no
+ * feedback of any kind.
+ *
+ * The test parameters arrive in a burst of INIT datagrams (the
+ * server takes the first valid one and ignores the duplicates),
+ * the waiting UDP socket becomes the connected data socket of the
+ * single receiving stream, and the data stream is received until
+ * an END datagram arrives or no data datagram has been received
+ * for ONEWAY_IDLE_TIMEOUT_USECS.  The test report (throughput,
+ * lost/total datagrams, jitter) is printed locally; only the
+ * client can print send-side statistics.
+ */
+static int
+iperf_one_way_server(struct iperf_test *test)
+{
+    /*
+     * An INIT datagram is at most as large as the parameter blob
+     * the control connection accepts, plus the control header.
+     */
+    char buf[MAX_PARAMS_JSON_STRING + ONEWAY_HDR_SIZE + COOKIE_SIZE + sizeof(uint32_t)];
+    char hdr[ONEWAY_HDR_SIZE + COOKIE_SIZE];
+    struct sockaddr_storage sa_peer;
+    socklen_t sa_len;
+    struct iperf_stream *sp;
+    struct iperf_time now, last_data_time, diff_time;
+    struct timeval *timeout;
+    struct timeval used_timeout;
+    fd_set read_set;
+    uint32_t magic;
+    uint32_t json_len;
+    uint8_t type;
+    char *cookie, *json;
+    int64_t timeout_us;
+    int s, result, sz;
+    int timers_running = 0;
+
+    /*
+     * Wait for a valid INIT datagram announcing a test.  Malformed
+     * datagrams are ignored.  If an idle timeout is configured, the
+     * server forces a restart exactly like a normal server that
+     * never sees a connection request.
+     */
+    for (;;) {
+	FD_ZERO(&read_set);
+	FD_SET(test->prot_listener, &read_set);
+	timeout = NULL;
+	if (test->settings->idle_timeout > 0) {
+	    used_timeout.tv_sec = test->settings->idle_timeout;
+	    used_timeout.tv_usec = 0;
+	    timeout = &used_timeout;
+	}
+	result = select(test->prot_listener + 1, &read_set, NULL, NULL, timeout);
+	if (result < 0 && errno != EINTR) {
+	    i_errno = IESELECT;
+	    return -1;
+	}
+	if (result == 0) {
+	    test->server_forced_idle_restarts_count += 1;
+	    if (test->debug)
+		printf("Server restart (#%d) in idle state as no connection request was received for %d sec\n",
+		       test->server_forced_idle_restarts_count, test->settings->idle_timeout);
+	    i_errno = IENOMSG;
+	    return -1;
+	}
+	sa_len = sizeof(sa_peer);
+	sz = recvfrom(test->prot_listener, buf, sizeof(buf), 0, (struct sockaddr *) &sa_peer, &sa_len);
+	if (sz < 0) {
+	    if (errno == EINTR)
+		continue;
+	    i_errno = IERECVMESSAGE;
+	    return -1;
+	}
+	if (one_way_parse_control(buf, sz, &type, &cookie, &json_len, &json) < 0 || type != ONEWAY_TYPE_INIT)
+	    continue;
+	if (test->debug)
+	    printf("one-way: INIT datagram received (%d bytes) on socket %d\n", sz, test->prot_listener);
+	break;
+    }
+
+    /* Apply the announced test parameters. */
+    memcpy(test->cookie, cookie, COOKIE_SIZE);
+    if (iperf_json_to_parameters(test, json) < 0)
+	return -1;
+    /* A one-way server only ever receives. */
+    if (test->mode != RECEIVER) {
+	errarg = "reverse/bidirectional parameters";
+	i_errno = IEONEWAYINCOMPAT;
+	return -1;
+    }
+
+    /*
+     * Turn the waiting UDP socket into the connected data socket of
+     * the single stream, mirroring iperf_udp_accept() minus the
+     * accept reply (which the client could never receive) and the
+     * replacement listener (the next test announces a fresh socket
+     * in iperf_server_listen()).
+     */
+    s = test->prot_listener;
+    test->prot_listener = -1;
+    if (connect(s, (struct sockaddr *) &sa_peer, sa_len) < 0) {
+	i_errno = IESTREAMACCEPT;
+	return -1;
+    }
+
+    /* Check and set socket buffer sizes */
+    result = iperf_udp_buffercheck(test, s);
+    if (result < 0)
+	/* error */
+	return result;
+    /*
+     * If the socket buffer was too small, but it was the default
+     * size, then try explicitly setting it to something larger.
+     */
+    if (result > 0) {
+	if (test->settings->socket_bufsize == 0) {
+            char str[WARN_STR_LEN];
+	    int bufsize = test->settings->blksize + UDP_BUFFER_EXTRA;
+	    snprintf(str, sizeof(str), "Increasing socket buffer size to %d",
+	             bufsize);
+	    warning(str);
+	    test->settings->socket_bufsize = bufsize;
+	    result = iperf_udp_buffercheck(test, s);
+	    if (result < 0)
+		return result;
+	}
+    }
+
+    if (test->settings->gso)
+        iperf_udp_gso(test, s);
+    if (test->settings->gro)
+        iperf_udp_gro(test, s);
+
+    /* apply other common socket options */
+    if (iperf_common_sockopts(test, s) < 0)
+        return -1;
+
+    if ((sp = iperf_new_stream(test, s, 0)) == NULL)    /* receiving stream */
+	return -1;
+
+    if (s > test->max_fd) test->max_fd = s;
+
+    if (test->on_new_stream)
+        test->on_new_stream(sp);
+
+    /* Begin calculating CPU utilization */
+    cpu_util(NULL);
+
+    /*
+     * Drive the state machine locally: there is no control
+     * connection to exchange TEST_START/TEST_RUNNING states on.
+     * TEST_RUNNING is entered immediately so that data datagrams
+     * are accounted for from the very first one (iperf_udp_recv()
+     * only counts in TEST_RUNNING); the test clocks and interval
+     * timers are started when the first data datagram actually
+     * arrives, so that the report covers the data phase and not
+     * the INIT burst that precedes it.
+     */
+    iperf_set_test_state(test, TEST_RUNNING);
+
+    /*
+     * Receive the data stream.  Everything currently queued on
+     * the socket is drained first, so that select() is only needed
+     * while waiting for new datagrams.  Each datagram is inspected
+     * (MSG_PEEK) before it is handed to the receive path: a
+     * datagram counts as a control datagram only if magic and
+     * version match (and, to belong to this test, the cookie
+     * matches too).  A data datagram would have to begin with the
+     * magic value and the right version, and carry the current
+     * random 36-character UUID cookie, to be misclassified; the
+     * chance of that happening by accident is negligible.
+     */
+    iperf_time_now(&last_data_time);
+    for (;;) {
+	for (;;) {
+	    sz = recv(sp->socket, hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT);
+	    if (sz < 0)
+		break;
+	    memcpy(&magic, hdr, sizeof(magic));
+	    if (sz == (int) sizeof(hdr) && magic == htonl(ONEWAY_MAGIC) && (uint8_t) hdr[4] == ONEWAY_VERSION) {
+		int is_end = (uint8_t) hdr[5] == ONEWAY_TYPE_END &&
+			     memcmp(hdr + ONEWAY_HDR_SIZE, test->cookie, COOKIE_SIZE) == 0;
+
+		/* A control datagram (ours or a foreign one): drop it. */
+		if (test->debug)
+		    printf("one-way: dropping %s datagram\n", is_end ? "END" : "control");
+		if (recv(sp->socket, buf, sizeof(buf), 0) < 0) {
+		    i_errno = IERECVMESSAGE;
+		    return -1;
+		}
+		if (is_end)
+		    goto test_done;
+		continue;
+	    }
+
+		/* A data datagram: start the clocks on the first one. */
+	    if (!timers_running) {
+		if (iperf_init_test(test) < 0)
+		    return -1;
+		if (create_server_timers(test) < 0)
+		    return -1;
+		if (create_server_omit_timer(test) < 0)
+		    return -1;
+		timers_running = 1;
+	    }
+
+		/* Hand the datagram to the regular receive path. */
+	    if (iperf_recv_mt(sp) < 0) {
+		i_errno = IESTREAMREAD;
+		return -1;
+	    }
+	    iperf_time_now(&last_data_time);
+	}
+
+	/* Nothing queued: run the timers, then wait for more data. */
+	iperf_time_now(&now);
+	tmr_run(&now);
+
+	/*
+	 * The server-side duration watchdog (create_server_timers) may
+	 * have finished the test and freed the streams already.
+	 */
+	if (test->done)
+	    break;
+
+	/* Wait no longer than until the next timer expiry or the
+	 * one-way idle timeout. */
+	iperf_time_diff(&last_data_time, &now, &diff_time);
+	timeout_us = ONEWAY_IDLE_TIMEOUT_USECS - iperf_time_in_usecs(&diff_time);
+	timeout = tmr_timeout(&now);
+	if (timeout != NULL) {
+	    int64_t t = timeout->tv_sec * SEC_TO_US + timeout->tv_usec;
+	    if (t < timeout_us)
+		timeout_us = t;
+	}
+	/* No data datagram for ONEWAY_IDLE_TIMEOUT_USECS ends the test. */
+	if (timeout_us <= 0)
+	    break;
+	used_timeout.tv_sec = timeout_us / SEC_TO_US;
+	used_timeout.tv_usec = timeout_us % SEC_TO_US;
+
+	FD_ZERO(&read_set);
+	FD_SET(sp->socket, &read_set);
+	result = select(sp->socket + 1, &read_set, NULL, NULL, &used_timeout);
+	if (result < 0 && errno != EINTR) {
+	    i_errno = IESELECT;
+	    return -1;
+	}
+    }
+  test_done:
+
+    /*
+     * Finish the test like the TEST_END handling of a normal
+     * server, minus everything that talks to the control
+     * connection: the full UDP report (throughput, lost/total
+     * datagrams, jitter) is printed locally.  TEST_END is the
+     * state in which the normal server flow prints its report.
+     */
+    if (!timers_running) {
+	/*
+	 * No data datagram was ever received, so iperf_init_test()
+	 * never ran; give the report a sane zero-length window.
+	 */
+	iperf_time_now(&now);
+	SLIST_FOREACH(sp, &test->streams, streams)
+	    sp->result->start_time = sp->result->start_time_fixed = now;
+    }
+    test->done = 1;
+    cpu_util(test->cpu_util);
+    test->stats_callback(test);
+    SLIST_FOREACH(sp, &test->streams, streams) {
+        FD_CLR(sp->socket, &test->read_set);
+        FD_CLR(sp->socket, &test->write_set);
+        close(sp->socket);
+    }
+    iperf_set_test_state(test, TEST_END);
+    test->reporter_callback(test);
+    if (test->on_test_finish)
+        test->on_test_finish(test);
+    iperf_set_test_state(test, IPERF_DONE);
+    return 0;
+}
+
+
 int
 iperf_run_server(struct iperf_test *test)
 {
@@ -617,6 +967,33 @@ iperf_run_server(struct iperf_test *test)
     send_streams_accepted = 0;
     rec_streams_accepted = 0;
     rcv_timeout_us = (test->settings->rcv_timeout.secs * SEC_TO_US) + test->settings->rcv_timeout.usecs;
+
+    if (test->one_way) {
+	int rc;
+
+	/*
+	 * One-way mode runs the whole test without a control
+	 * connection and returns only after the test has finished;
+	 * the normal select() loop below is never reached.
+	 */
+	rc = iperf_one_way_server(test);
+	if (rc < 0) {
+	    cleanup_server(test);
+	    return -1;
+	}
+	if (test->json_output) {
+	    if (iperf_json_finish(test) < 0)
+		return -1;
+	}
+	iflush(test);
+	cleanup_server(test);
+
+	if (test->server_affinity != -1)
+	    if (iperf_clearaffinity(test) != 0)
+		return -2;
+
+	return 0;
+    }
 
     while (test->state != IPERF_DONE) {
 
