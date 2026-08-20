@@ -406,6 +406,24 @@ client.
 Test in both directions (normal and reverse), with both the client and
 server sending and receiving data simultaneously
 .TP
+.BR --one-way
+Run a one-way UDP throughput test across a strictly unidirectional
+communication link where the server (B) cannot send any data or
+acknowledgments back to the client (A).
+This flag must be specified on both the server (\fB-s --one-way\fR)
+and the client (\fB-c server -u --one-way\fR).
+The client requires \fB-u\fR (\fB--udp\fR) and drives the test
+unidirectionally without a TCP control connection, announcing test
+parameters in an initial burst of 10 INIT datagrams.
+The default UDP target bitrate of 1 Mbit/sec applies; specify
+\fB-b 0\fR on the client to transmit at wire speed (unlimited bitrate).
+Because there is no reverse channel, measured throughput, packet loss,
+and jitter are computed and printed exclusively by the server; the
+client prints only local send-side statistics and a notice.
+Options requiring bidirectional communication (\fB--reverse\fR,
+\fB--bidir\fR, \fB--parallel\fR > 1, authentication, and
+\fB--get-server-output\fR) are incompatible and will produce an error.
+.TP
 .BR -w ", " --window " \fIn\fR[KMGT]"
 Set t he socket buffer size / window size.
 This value gets sent to the server and used on that side too;

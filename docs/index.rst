@@ -61,6 +61,7 @@ Contents
    obtaining
    building
    invoking
+   one-way-mode
    dev
    faq
 

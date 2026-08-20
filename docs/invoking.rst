@@ -111,6 +111,12 @@ the executable.
           The client can be made to retrieve the server-side output for  a  given
           test by specifying the --get-server-output flag.
    
+          For strictly unidirectional links (such as data diodes, satellite
+          broadcasts, or simplex optical taps) where the server cannot send
+          any data or acknowledgments back to the client, iperf3 provides a
+          dedicated one-way UDP mode via the --one-way flag. See the
+          :doc:`one-way-mode` documentation for details.
+   
           Either the client or the server can produce its output in a JSON struc-
           ture,  useful for integration with other programs, by passing it the -J
           flag.  Normally the contents of the JSON structure are only  completely
@@ -388,6 +394,23 @@ the executable.
           --bidir
                  Test in both directions (normal  and  reverse),  with  both  the
                  client and server sending and receiving data simultaneously
+   
+          --one-way
+                 Run a one-way UDP throughput test across a strictly unidirec-
+                 tional communication link where the server (B) cannot send any
+                 data or acknowledgments back to the client (A).  This flag must
+                 be specified on both the server (-s --one-way) and the  client
+                 (-c  server  -u --one-way).  The client requires -u (--udp) and
+                 drives the test unidirectionally without a TCP control connec-
+                 tion, announcing test parameters in an initial burst of 10 INIT
+                 datagrams.  The default UDP target bitrate of 1 Mbit/sec applies;
+                 specify  -b 0 on the client to transmit at wire speed (unlimi-
+                 ted bitrate).  Because there is no reverse  channel,  measured
+                 throughput,  packet  loss,  and  jitter  are computed and dis-
+                 played exclusively by the server; the  client  prints  only  a
+                 send-side  summary and a notice.  Options requiring bidirectio-
+                 nal communication (--reverse, --bidir,  --parallel  >  1,  auth
+                 options, and --get-server-output) are rejected.
    
           -w, --window n[KMGT]
                  Set t he socket buffer size / window size.  This value gets sent
